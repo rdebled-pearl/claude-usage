@@ -56,7 +56,9 @@ PROGRESS_PATH = os.path.join(BASE_DIR, "ingest.progress")
 # (launchd just polls with --every-minutes), so any run -- scheduled, manual,
 # or from the dashboard -- resets the countdown the dashboard shows.
 SCHEDULE_PATH = os.path.join(BASE_DIR, "ingest.schedule.json")
-PROJECTS_DIR = os.path.expanduser("~/.claude/projects")
+# Name the default config dir's account gets. Existing rows (ingested before
+# accounts were tracked, always from ~/.claude) are backfilled with it.
+DEFAULT_ACCOUNT = "default"
 PR_LOOKUP_LIMIT_PER_RUN = 50
 PR_CACHE_TTL_SECONDS = 24 * 3600
 
@@ -113,6 +115,8 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS usage_events (
     message_id TEXT PRIMARY KEY,
     session_id TEXT NOT NULL,
+    -- Claude Code account (config dir) the transcript came from.
+    account TEXT,
     date TEXT NOT NULL,
     timestamp TEXT NOT NULL,
     model TEXT,
@@ -153,6 +157,7 @@ CREATE TABLE IF NOT EXISTS tool_calls (
     tool_use_id TEXT PRIMARY KEY,
     message_id TEXT,
     session_id TEXT,
+    account TEXT,
     date TEXT,
     timestamp TEXT,
     model TEXT,
@@ -264,11 +269,20 @@ def _migrate_to_3(conn):
     conn.execute("UPDATE ingest_state SET byte_offset = 0")
 
 
+def _migrate_to_4(conn):
+    """Per-account tagging. Everything ingested so far came from ~/.claude,
+    so it's backfilled as the default account; no re-read needed."""
+    for table in ("usage_events", "tool_calls"):
+        _add_columns(conn, table, {"account": "TEXT"})
+        conn.execute(f"UPDATE {table} SET account = ? WHERE account IS NULL", (DEFAULT_ACCOUNT,))
+
+
 # version number -> function that upgrades a DB from (version-1) to (version).
 MIGRATIONS = {
     1: _migrate_to_1,
     2: _migrate_to_2,
     3: _migrate_to_3,
+    4: _migrate_to_4,
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 
@@ -370,14 +384,51 @@ def resolve_repo(conn, cwd):
     return repo
 
 
-def session_files():
-    return glob.glob(os.path.join(PROJECTS_DIR, "*", "*.jsonl"))
+def account_name(config_dir):
+    """Label for a Claude Code config dir: ~/.claude -> 'default',
+    ~/.claude-<x> -> '<x>', anything else -> its basename without the dot."""
+    base = os.path.basename(os.path.normpath(config_dir))
+    if base == ".claude":
+        return DEFAULT_ACCOUNT
+    if base.startswith(".claude-"):
+        return base[len(".claude-"):]
+    return base.lstrip(".") or DEFAULT_ACCOUNT
 
 
-def subagent_files():
+def discover_accounts():
+    """[(account, config_dir)] for every Claude Code config dir with a
+    projects/ folder. Claude Code reads its config dir from CLAUDE_CONFIG_DIR
+    (default ~/.claude), so people running several accounts point it at
+    separate dirs. We pick up ~/.claude, any ~/.claude-*, the current
+    CLAUDE_CONFIG_DIR, and extra dirs listed (colon-separated) in
+    CLAUDE_USAGE_CONFIG_DIRS -- launchd runs without the user's shell env, so
+    a non-~/.claude-* dir must be listed there to be ingested on schedule."""
+    home = os.path.expanduser("~")
+    candidates = [os.path.join(home, ".claude")]
+    candidates += sorted(glob.glob(os.path.join(home, ".claude-*")))
+    if os.environ.get("CLAUDE_CONFIG_DIR"):
+        candidates.append(os.environ["CLAUDE_CONFIG_DIR"])
+    candidates += [d for d in os.environ.get("CLAUDE_USAGE_CONFIG_DIRS", "").split(":") if d]
+
+    accounts, seen = [], set()
+    for candidate in candidates:
+        config_dir = os.path.expanduser(candidate)
+        real = os.path.realpath(config_dir)
+        if real in seen or not os.path.isdir(os.path.join(config_dir, "projects")):
+            continue
+        seen.add(real)
+        accounts.append((account_name(config_dir), config_dir))
+    return accounts
+
+
+def session_files(config_dir):
+    return glob.glob(os.path.join(config_dir, "projects", "*", "*.jsonl"))
+
+
+def subagent_files(config_dir):
     # <project>/<session_id>/subagents/agent-<agentId>.jsonl; sidecar
     # agent-<agentId>.meta.json carries agentType/description.
-    return glob.glob(os.path.join(PROJECTS_DIR, "*", "*", "subagents", "*.jsonl"))
+    return glob.glob(os.path.join(config_dir, "projects", "*", "*", "subagents", "*.jsonl"))
 
 
 def load_agent_meta(jsonl_path):
@@ -420,7 +471,7 @@ def measure_tool_result(content):
     return chars, images
 
 
-def record_tool_uses(conn, obj, message, local_date, repo, is_subagent):
+def record_tool_uses(conn, obj, message, local_date, repo, is_subagent, account):
     for block in message.get("content") or []:
         if not isinstance(block, dict) or block.get("type") != "tool_use" or not block.get("id"):
             continue
@@ -430,11 +481,11 @@ def record_tool_uses(conn, obj, message, local_date, repo, is_subagent):
         agent_id = obj.get("agentId") if is_subagent else None
         conn.execute(
             """INSERT OR IGNORE INTO tool_calls
-               (tool_use_id, message_id, session_id, date, timestamp, model, repo,
+               (tool_use_id, message_id, session_id, account, date, timestamp, model, repo,
                 is_subagent, tool_name, mcp_server, mcp_tool, skill, input_chars, agent_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
-                block["id"], message.get("id"), obj.get("sessionId"), local_date,
+                block["id"], message.get("id"), obj.get("sessionId"), account, local_date,
                 obj.get("timestamp"), message.get("model"), repo,
                 1 if is_subagent else 0, name, server, tool,
                 tool_input.get("skill") if name == "Skill" else None,
@@ -563,7 +614,7 @@ def record_tool_results(conn, obj):
         )
 
 
-def ingest_file(conn, path, is_subagent=False, agent_type=None, agent_description=None):
+def ingest_file(conn, path, account, is_subagent=False, agent_type=None, agent_description=None):
     row = conn.execute(
         "SELECT byte_offset FROM ingest_state WHERE file_path = ?", (path,)
     ).fetchone()
@@ -639,17 +690,18 @@ def ingest_file(conn, path, is_subagent=False, agent_type=None, agent_descriptio
             before = conn.total_changes
             conn.execute(
                 """INSERT OR IGNORE INTO usage_events
-                   (message_id, session_id, date, timestamp, model, repo, branch, cwd,
+                   (message_id, session_id, account, date, timestamp, model, repo, branch, cwd,
                     is_subagent, agent_id, agent_type, agent_description,
                     input_tokens, output_tokens, cache_read_input_tokens,
                     cache_creation_input_tokens, cache_creation_5m_tokens,
                     cache_creation_1h_tokens, thinking_tokens,
                     input_price_per_mtok, output_price_per_mtok,
                     input_cost, output_cost, cache_write_cost, cache_read_cost, total_cost)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     message_id,
                     obj.get("sessionId"),
+                    account,
                     local_date,
                     ts,
                     model,
@@ -693,7 +745,7 @@ def ingest_file(conn, path, is_subagent=False, agent_type=None, agent_descriptio
                          AND attribution_mcp_tool IS NULL AND attribution_skill IS NULL""",
                     (*attribution, message_id),
                 )
-            record_tool_uses(conn, obj, message, local_date, repo, is_subagent)
+            record_tool_uses(conn, obj, message, local_date, repo, is_subagent, account)
 
     conn.execute(
         """INSERT INTO ingest_state (file_path, byte_offset) VALUES (?, ?)
@@ -841,20 +893,22 @@ def main(argv=None):
 
     total_inserted = 0
     files_seen = 0
-    sessions = list(session_files())
-    subagents = list(subagent_files())
+    accounts = discover_accounts()
+    log("accounts: " + ", ".join(f"{name}={d}" for name, d in accounts))
+    sessions = [(account, p) for account, d in accounts for p in session_files(d)]
+    subagents = [(account, p) for account, d in accounts for p in subagent_files(d)]
     total_files = len(sessions) + len(subagents) or 1
     write_progress(0.0, "Scanning Claude Code transcripts\u2026")
-    for path in sessions:
+    for account, path in sessions:
         files_seen += 1
-        total_inserted += ingest_file(conn, path)
+        total_inserted += ingest_file(conn, path, account)
         write_progress(0.8 * files_seen / total_files,
                        f"Parsing transcripts ({files_seen}/{total_files})")
-    for path in subagents:
+    for account, path in subagents:
         files_seen += 1
         meta = load_agent_meta(path)
         total_inserted += ingest_file(
-            conn, path, is_subagent=True,
+            conn, path, account, is_subagent=True,
             agent_type=meta.get("agentType"), agent_description=meta.get("description"),
         )
         write_progress(0.8 * files_seen / total_files,

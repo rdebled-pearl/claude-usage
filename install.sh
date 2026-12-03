@@ -198,6 +198,14 @@ if [ -n "$GH_PATH" ]; then
     LAUNCHD_PATH="$(dirname "$GH_PATH"):${LAUNCHD_PATH}"
 fi
 
+# Extra Claude Code config dirs (beyond ~/.claude and ~/.claude-*) to ingest;
+# launchd doesn't see the shell env, so bake the install-time value in.
+EXTRA_PLIST_ENV=""
+if [ -n "${CLAUDE_USAGE_CONFIG_DIRS:-}" ]; then
+    EXTRA_PLIST_ENV="        <key>CLAUDE_USAGE_CONFIG_DIRS</key>
+        <string>${CLAUDE_USAGE_CONFIG_DIRS}</string>"
+fi
+
 cat > "$PLIST_PATH" <<PLISTEOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -218,6 +226,7 @@ cat > "$PLIST_PATH" <<PLISTEOF
         <string>${DATA_DIR}</string>
         <key>PATH</key>
         <string>${LAUNCHD_PATH}</string>
+${EXTRA_PLIST_ENV}
     </dict>
     <key>StartInterval</key>
     <integer>${INGEST_POLL_SECONDS}</integer>
