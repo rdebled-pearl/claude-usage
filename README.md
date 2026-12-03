@@ -8,7 +8,7 @@ usage, cost, PRs, and trends.
 
 | File | Role |
 |------|------|
-| `ingest.py` | Reads `~/.claude/projects/**` transcripts into `usage.db`. Stdlib-only; run on a schedule by launchd. |
+| `ingest.py` | Reads `projects/**` transcripts from every Claude Code config dir (see [Multiple accounts](#multiple-accounts)) into `usage.db`. Stdlib-only; run on a schedule by launchd. |
 | `dashboard.py` | Streamlit app: Overview, Explore, Insights, PRs, Trends, Tools, and an "Ask" tab (Claude API or Claude Code login). |
 | `ask_mcp_server.py` | Read-only SQL tool for the "Ask" tab, used directly by the API backend and as a stdio MCP server by the Claude Code backend. Stdlib-only. |
 | `run_dashboard.sh` | Launches the Streamlit server (headless, port 8501). |
@@ -122,9 +122,31 @@ backends, picked automatically:
 
 - `CLAUDE_USAGE_DATA_DIR` — override where `usage.db` and logs live.
 - `CLAUDE_USAGE_INSTALL_DIR` — override where the program is installed.
+- `CLAUDE_USAGE_CONFIG_DIRS` — extra Claude Code config dirs to ingest,
+  colon-separated (see below).
 
 Both default per the resolution described in `install.sh`; a pre-existing
 `~/.claude-usage/usage.db` is detected and reused (and migrated on reinstall).
+
+## Multiple accounts
+
+Claude Code keeps its config, login and transcripts in `CLAUDE_CONFIG_DIR`
+(default `~/.claude`). If you run more than one account by pointing that at
+separate dirs, ingest reads all of them and tags each row with an account:
+
+| Config dir | Account |
+|------------|---------|
+| `~/.claude` | `default` |
+| `~/.claude-<name>` | `<name>` |
+| `$CLAUDE_CONFIG_DIR` or a dir in `CLAUDE_USAGE_CONFIG_DIRS` | its folder name |
+
+A dir is only picked up if it has a `projects/` folder. The scheduled job runs
+without your shell's environment, so a dir outside `~/.claude-*` has to be
+set in `CLAUDE_USAGE_CONFIG_DIRS` when you run `install.sh` (or
+`claude-usage --update`) to be ingested on schedule. With more
+than one account, the dashboard adds an account filter and a "Cost by account"
+chart. `cleanupPeriodDays` is per config dir, so set it in each one's
+`settings.json`.
 
 ## Uninstall
 

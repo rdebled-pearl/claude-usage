@@ -20,7 +20,9 @@ MAX_ROWS = 500
 # table (it never sees the DB schema directly, only this string).
 USAGE_EVENTS_SCHEMA = """
 Table usage_events (one row per Claude Code assistant turn):
-  message_id TEXT primary key, session_id TEXT, date TEXT ('YYYY-MM-DD', local day),
+  message_id TEXT primary key, session_id TEXT,
+  account TEXT (Claude Code account / config dir: 'default' = ~/.claude, '<x>' = ~/.claude-<x>),
+  date TEXT ('YYYY-MM-DD', local day),
   timestamp TEXT (raw UTC ISO8601), model TEXT, repo TEXT, branch TEXT, cwd TEXT,
   pr_number INTEGER (nullable), pr_url TEXT (nullable),
   input_tokens INTEGER, output_tokens INTEGER,
@@ -39,7 +41,8 @@ Table usage_events (one row per Claude Code assistant turn):
 
 Table tool_calls (one row per tool invocation):
   tool_use_id TEXT primary key, message_id TEXT (the usage_events turn that made the call),
-  session_id TEXT, date TEXT, timestamp TEXT, model TEXT, repo TEXT, is_subagent INTEGER,
+  session_id TEXT, account TEXT, date TEXT, timestamp TEXT, model TEXT, repo TEXT,
+  is_subagent INTEGER,
   tool_name TEXT (e.g. 'Bash', 'Read', 'mcp__clickup__clickup_get_task'),
   mcp_server TEXT, mcp_tool TEXT (nullable; parsed from mcp__<server>__<tool> names),
   skill TEXT (nullable; the skill name for tool_name = 'Skill'),

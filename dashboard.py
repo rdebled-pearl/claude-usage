@@ -172,9 +172,11 @@ def load_data(db_mtime):
     attribution = ", ".join(
         c if c in columns else f"NULL AS {c}" for c in ATTRIBUTION_COLUMNS
     )
+    # account arrives with schema v4; before that everything is ~/.claude.
+    account = "account" if "account" in columns else f"'{DEFAULT_ACCOUNT}' AS account"
     df = pd.read_sql_query(
         f"""
-        SELECT date, timestamp, session_id, model, repo, branch, pr_number, pr_url,
+        SELECT date, timestamp, session_id, {account}, model, repo, branch, pr_number, pr_url,
                is_subagent, agent_id, agent_type, agent_description,
                input_tokens, output_tokens, cache_read_input_tokens,
                cache_creation_5m_tokens, cache_creation_1h_tokens, thinking_tokens,
@@ -186,6 +188,7 @@ def load_data(db_mtime):
     )
     conn.close()
     df["date"] = pd.to_datetime(df["date"])
+    df["account"] = df["account"].fillna(DEFAULT_ACCOUNT)
     df["total_cost"] = df["total_cost"].fillna(0.0)
     df["is_subagent"] = df["is_subagent"].fillna(0).astype(bool)
 
@@ -200,6 +203,8 @@ def load_data(db_mtime):
     return df
 
 
+# Mirrors ingest.DEFAULT_ACCOUNT (the ~/.claude config dir).
+DEFAULT_ACCOUNT = "default"
 ATTRIBUTION_COLUMNS = ("attribution_mcp_server", "attribution_mcp_tool", "attribution_skill")
 # Mirrors ingest.CHARS_PER_TOKEN, which computes tool_calls.result_tokens_est.
 CHARS_PER_TOKEN_EST = 4
@@ -216,10 +221,11 @@ def load_tool_calls(db_mtime):
         cost_cols = ", ".join(
             f"t.{c}" if c in columns else f"NULL AS {c}" for c in TOOL_COST_COLUMNS
         )
+        account = "t.account" if "account" in columns else f"'{DEFAULT_ACCOUNT}' AS account"
         # PR comes from the turn that made the call (tool_calls has no PR of
         # its own; PR enrichment only updates usage_events).
         df = pd.read_sql_query(
-            f"""SELECT t.date, t.timestamp, t.session_id, t.model, t.repo, t.is_subagent, t.tool_name,
+            f"""SELECT t.date, t.timestamp, t.session_id, {account}, t.model, t.repo, t.is_subagent, t.tool_name,
                        t.mcp_server, t.mcp_tool, t.skill, t.result_chars, t.result_images,
                        t.result_tokens_est, t.is_error, {cost_cols}, u.pr_number
                 FROM tool_calls t
@@ -232,6 +238,7 @@ def load_tool_calls(db_mtime):
         conn.close()
     if not df.empty:
         df["date"] = pd.to_datetime(df["date"])
+        df["account"] = df["account"].fillna(DEFAULT_ACCOUNT)
         # Local wall-clock time (tz-naive), for hourly charts.
         local_tz = dt.datetime.now().astimezone().tzinfo
         df["ts_local"] = (
@@ -587,8 +594,9 @@ def inject_css():
 
 
 RANGE_OPTIONS = ["Today", "7d", "30d", "90d", "All", "Custom"]
-FILTER_PARAMS = ("range", "repo", "model", "from", "to")
-FILTER_WIDGET_KEYS = ("f_range", "f_repos", "f_models", "f_custom")
+FILTER_PARAMS = ("range", "account", "repo", "model", "from", "to")
+FILTER_WIDGET_KEYS = ("f_range", "f_accounts", "f_repos", "f_models", "f_custom")
+MULTI_FILTER_PARAMS = ("account", "repo", "model")
 FILTER_PREFS_KEY = "filter-prefs"
 
 # Headless bridge between the URL-held filter state and localStorage, so a
@@ -623,7 +631,7 @@ def _restore_filters():
         return
     parsed = urllib.parse.parse_qs(saved)
     st.query_params.from_dict(
-        {k: v if k in ("repo", "model") else v[0] for k, v in parsed.items() if k in FILTER_PARAMS}
+        {k: v if k in MULTI_FILTER_PARAMS else v[0] for k, v in parsed.items() if k in FILTER_PARAMS}
     )
     for key in FILTER_WIDGET_KEYS:
         st.session_state.pop(key, None)
@@ -636,7 +644,7 @@ def _parse_iso_date(value):
         return None
 
 
-def _seed_filter_state(repo_options, model_options, min_date, max_date):
+def _seed_filter_state(account_options, repo_options, model_options, min_date, max_date):
     """Initialise filter widget state from the URL, once per session (or after
     a restore). Values are validated so a stale/hand-edited URL can't feed a
     widget an option it doesn't have."""
@@ -647,6 +655,8 @@ def _seed_filter_state(repo_options, model_options, min_date, max_date):
     if "f_range" not in st.session_state:
         preset = qp.get("range")
         st.session_state.f_range = preset if preset in RANGE_OPTIONS else "All"
+    if "f_accounts" not in st.session_state:
+        st.session_state.f_accounts = [a for a in qp.get_all("account") if a in account_options]
     if "f_repos" not in st.session_state:
         st.session_state.f_repos = [r for r in qp.get_all("repo") if r in repo_options]
     if "f_models" not in st.session_state:
@@ -659,11 +669,13 @@ def _seed_filter_state(repo_options, model_options, min_date, max_date):
         st.session_state.f_custom = (start, end)
 
 
-def _persist_filters(preset, repos, models, custom_range):
+def _persist_filters(preset, accounts, repos, models, custom_range):
     """Mirror the current selection into the URL and localStorage."""
     params = {}
     if preset:
         params["range"] = preset
+    if accounts:
+        params["account"] = accounts
     if repos:
         params["repo"] = repos
     if models:
@@ -693,19 +705,32 @@ def _persist_filters(preset, repos, models, custom_range):
 def filter_bar(df):
     """One always-visible row above every chart; every tab reads its output."""
     min_date, max_date = df["date"].min().date(), df["date"].max().date()
+    account_options = sorted(df["account"].dropna().unique())
     repo_options = sorted(df["repo"].dropna().unique())
     model_options = sorted(df["model"].dropna().unique())
-    _seed_filter_state(repo_options, model_options, min_date, max_date)
+    _seed_filter_state(account_options, repo_options, model_options, min_date, max_date)
+    # The account picker only appears once there's more than one account.
+    multi_account = len(account_options) > 1
 
     # Two stacked rows: the custom-range picker only appears for "Custom",
     # directly under the preset control rather than off to the side.
     filter_row = st.container(key="filter-bar-row")
-    c_preset, c_repo, c_model = filter_row.columns([2, 1.5, 1.5])
+    widths = [2, 1.2, 1.5, 1.5] if multi_account else [2, 1.5, 1.5]
+    cols = filter_row.columns(widths)
+    c_preset, c_repo, c_model = cols[0], cols[-2], cols[-1]
     with c_preset:
         preset = st.segmented_control(
             "Date range", RANGE_OPTIONS,
             key="f_range", label_visibility="collapsed",
         )
+
+    accounts = []
+    if multi_account:
+        with cols[1]:
+            accounts = st.multiselect(
+                "Account", account_options, key="f_accounts",
+                placeholder="All accounts", label_visibility="collapsed",
+            )
 
     with c_repo:
         repos = st.multiselect(
@@ -720,7 +745,7 @@ def filter_bar(df):
 
     custom_range = None
     if preset == "Custom":
-        c_custom, _, _ = filter_row.columns([2, 1.5, 1.5])
+        c_custom = filter_row.columns(widths)[0]
         with c_custom:
             # Fixed width instead of the column-filling default, sized to
             # hold just the date-range content.
@@ -730,7 +755,7 @@ def filter_bar(df):
                 label_visibility="collapsed", width=300,
             )
 
-    _persist_filters(preset, repos, models, custom_range)
+    _persist_filters(preset, accounts, repos, models, custom_range)
 
     preset_days = {"7d": 7, "30d": 30, "90d": 90}
     if preset == "Today":
@@ -746,6 +771,8 @@ def filter_bar(df):
         start, end = min_date, max_date
 
     out = df[(df["date"].dt.date >= start) & (df["date"].dt.date <= end)]
+    if accounts:
+        out = out[out["account"].isin(accounts)]
     if repos:
         out = out[out["repo"].isin(repos)]
     if models:
@@ -754,10 +781,12 @@ def filter_bar(df):
     st.caption(
         f"Showing **{start} to {end}** · {len(out):,} events · "
         f"{out['session_id'].nunique():,} sessions"
+        + (f" · account: {', '.join(accounts)}" if accounts else "")
         + (f" · repo: {', '.join(repos)}" if repos else "")
         + (f" · model: {', '.join(models)}" if models else "")
     )
-    meta = {"start": start, "end": end, "repos": repos, "models": models}
+    meta = {"start": start, "end": end, "accounts": accounts, "repos": repos, "models": models,
+            "multi_account": multi_account}
     return out, meta
 
 
@@ -794,6 +823,8 @@ def previous_period(df_all, meta):
     out = df_all[
         (df_all["date"].dt.date >= prior_start) & (df_all["date"].dt.date <= prior_end)
     ]
+    if meta.get("accounts"):
+        out = out[out["account"].isin(meta["accounts"])]
     if meta.get("repos"):
         out = out[out["repo"].isin(meta["repos"])]
     if meta.get("models"):
@@ -928,6 +959,20 @@ def tab_overview(df, model_color_map, top_models, calls=None, meta=None):
             "writing the calls' input), counted when the tool was called -- see the "
             "Tools tab for the breakdown."
         )
+
+    if meta is not None and meta.get("multi_account"):
+        st.subheader("Cost by account")
+        by_account = df.groupby("account", as_index=False)["total_cost"].sum().sort_values(
+            "total_cost", ascending=True
+        )
+        fig = px.bar(
+            by_account, x="total_cost", y="account", orientation="h",
+            labels={"total_cost": "Cost ($)", "account": ""},
+        )
+        fig.update_traces(marker_color=emphasis_colors(len(by_account)))
+        style_axes(fig)
+        fig.update_layout(showlegend=False, height=max(160, 40 * len(by_account)))
+        st.plotly_chart(fig, width='stretch')
 
     left, right = st.columns(2)
 
@@ -1925,6 +1970,8 @@ def filter_tool_calls(tool_df, meta):
     out = tool_df[
         (tool_df["date"].dt.date >= meta["start"]) & (tool_df["date"].dt.date <= meta["end"])
     ]
+    if meta.get("accounts"):
+        out = out[out["account"].isin(meta["accounts"])]
     if meta.get("repos"):
         out = out[out["repo"].isin(meta["repos"])]
     if meta.get("models"):
